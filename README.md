@@ -150,6 +150,10 @@ tapeback tray
 
 Icon color shows the current state:
 **gray** = idle, **red** = recording, **orange** = processing.
+Select **Status** for a desktop notification with the current state.
+While idle, **Re-run Last Transcript** transcribes the most recently modified
+WAV in the vault's audio attachments and saves a new note. The tray notifies
+you when the note is ready or when processing fails.
 
 To autostart on login, create `~/.config/autostart/tapeback-tray.desktop`:
 
@@ -571,10 +575,11 @@ Enable with `systemctl --user enable --now tapeback-meetings-sync.timer`.
 
 ### Auto-stop and audio retention
 
-`TAPEBACK_AUTO_STOP_HOURS=8` catches a recording forgotten overnight;
+`TAPEBACK_AUTO_STOP_HOURS=4` caps a recording at four hours;
 `TAPEBACK_AUTO_STOP_SILENCE_MINUTES=30` stops when the meeting ended but the
-recorder kept running (both channels silent). Either way the recording is
-transcribed as usual. `TAPEBACK_AUDIO_RETENTION_DAYS=30` deletes vault audio
+recorder kept running (both channels silent). Both triggers apply to recordings
+started with `tapeback start` or the tray. Auto-stopped recordings are transcribed
+as usual. `TAPEBACK_AUDIO_RETENTION_DAYS=30` deletes vault audio
 older than 30 days **only** when its transcript was confirmed uploaded to
 meetings-mcp; audio that exists only locally is never deleted.
 

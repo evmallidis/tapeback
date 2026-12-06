@@ -1,5 +1,6 @@
 """System tray tests — state transitions and menu/SNI updates."""
 
+import os
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -130,6 +131,29 @@ def test_do_start_failure_resets_to_idle_via_threadsafe(tray_app):
     assert args[1] == TrayState.IDLE
 
 
+def test_watchdog_stops_and_processes_tray_recording(tray_app):
+    session_name = "2026-05-21_10-00-00"
+    tray_app._settings.auto_stop_silence_minutes = 15
+    tray_app._recorder.start.return_value = session_name
+    tray_app._recorder.get_session_info.return_value = {"session_name": session_name}
+    tray_app._loop = MagicMock()
+    tray_app._state = TrayState.RECORDING
+    with patch("tapeback.tray.detect_devices"), patch("tapeback.tray.RecordingWatchdog") as factory:
+        tray_app._do_start()
+        callback, *args = tray_app._loop.call_soon_threadsafe.call_args.args
+        callback(*args)
+        factory.return_value.start.assert_called_once()
+        factory.call_args.kwargs["on_status"]("Auto-stop: silent on both channels for 15 min")
+
+    callback, *args = tray_app._loop.call_soon_threadsafe.call_args.args
+    with patch("tapeback.tray.threading.Thread") as thread:
+        callback(*args)
+    factory.return_value.close.assert_called_once()
+    assert tray_app._state == TrayState.PROCESSING
+    assert thread.call_args.kwargs["target"] == tray_app._do_stop_and_process
+    thread.return_value.start.assert_called_once()
+
+
 # --- Stop recording ---
 
 
@@ -168,6 +192,44 @@ def test_do_stop_and_process_failure_returns_to_idle(tray_app):
 
 
 # --- Quit ---
+
+
+def test_rerun_uses_latest_saved_audio(tray_app, tmp_path):
+    tray_app._settings.vault_path = tmp_path
+    directory = tmp_path / tray_app._settings.attachments_dir
+    directory.mkdir(parents=True)
+    latest = directory / "2026-12-04-trimmed.wav"
+    older = directory / "2026-12-06.wav"
+    latest.touch()
+    older.touch()
+    os.utime(older, (1, 1))
+    tray_app._recorder.is_recording.return_value = False
+    tray_app._loop = MagicMock()
+    with patch("tapeback.tray.threading.Thread") as thread:
+        action = next(
+            item
+            for item in tray_app._current_menu_items()
+            if item.label == "Re-run Last Transcript"
+        )
+        assert action.enabled and action.on_clicked
+        action.on_clicked()
+    assert tray_app._state == TrayState.PROCESSING
+    with patch("tapeback.tray.process_file", return_value=tmp_path / "rerun.md") as process:
+        thread.call_args.kwargs["target"]()
+    assert process.call_args.args == (latest, tray_app._settings)
+    assert process.call_args.kwargs["do_summarize"] is False
+    calls = tray_app._loop.call_soon_threadsafe.call_args_list
+    assert calls[-2].args == (tray_app._update_state, TrayState.IDLE)
+    assert calls[-1].args == (tray_app._notify, "Transcript saved: rerun.md")
+
+
+def test_status_click_shows_current_state(tray_app):
+    tray_app._recorder.get_session_info.return_value = None
+    status = next(item for item in tray_app._current_menu_items() if item.label == "Status")
+    assert status.on_clicked
+    with patch.object(tray_app, "_notify") as notify:
+        status.on_clicked()
+    notify.assert_called_once_with("Idle — ready to record")
 
 
 def test_quit_during_recording_stops_recorder(tray_app, caplog):
@@ -238,9 +300,7 @@ def test_register_with_retry_succeeds_once_watcher_appears(monkeypatch):
     monkeypatch.setattr("tapeback.tray.register_with_watcher", late_watcher)
 
     assert asyncio.run(
-        _register_with_retry(
-            MagicMock(), ":1.9/StatusNotifierItem", asyncio.Event(), delay=0
-        )
+        _register_with_retry(MagicMock(), ":1.9/StatusNotifierItem", asyncio.Event(), delay=0)
     )
     assert calls == [":1.9/StatusNotifierItem"] * 3
 
@@ -255,9 +315,7 @@ def test_register_with_retry_gives_up_when_watcher_never_appears(monkeypatch):
     monkeypatch.setattr("tapeback.tray.register_with_watcher", never)
 
     assert not asyncio.run(
-        _register_with_retry(
-            MagicMock(), ":1.9/x", asyncio.Event(), attempts=2, delay=0
-        )
+        _register_with_retry(MagicMock(), ":1.9/x", asyncio.Event(), attempts=2, delay=0)
     )
 
 
@@ -272,6 +330,4 @@ def test_register_with_retry_stops_when_tray_quits(monkeypatch):
     stopped = asyncio.Event()
     stopped.set()
 
-    assert not asyncio.run(
-        _register_with_retry(MagicMock(), ":1.9/x", stopped, delay=60)
-    )
+    assert not asyncio.run(_register_with_retry(MagicMock(), ":1.9/x", stopped, delay=60))

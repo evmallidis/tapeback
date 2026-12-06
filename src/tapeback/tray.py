@@ -8,15 +8,16 @@ from collections.abc import Callable
 from enum import Enum, auto
 from pathlib import Path
 
-from dbus_next import BusType
+from dbus_next import BusType, Message, MessageType
 from dbus_next.aio import MessageBus
 
-from tapeback import _tray_icons
+from tapeback import _tray_icons, const
 from tapeback._dbusmenu import MENU_OBJECT_PATH, DBusMenu, MenuItem
 from tapeback._sni import SNI_OBJECT_PATH, StatusNotifierItem, register_with_watcher
 from tapeback._tray_env import TrayEnv, detect_tray_env
-from tapeback.pipeline import stop_and_process
-from tapeback.recorder import Recorder, detect_devices
+from tapeback._watchdog import RecordingWatchdog
+from tapeback.pipeline import process_file, stop_and_process
+from tapeback.recorder import Recorder, detect_devices, session_dir
 from tapeback.settings import Settings, get_settings
 
 logger = logging.getLogger(__name__)
@@ -63,6 +64,7 @@ _ID_PROCESSING = 3
 _ID_SEP = 4
 _ID_STATUS = 5
 _ID_QUIT = 6
+_ID_RERUN = 7
 
 
 def build_menu_items(
@@ -71,6 +73,7 @@ def build_menu_items(
     on_stop: Callable[[], None] | None = None,
     on_status: Callable[[], None] | None = None,
     on_quit: Callable[[], None] | None = None,
+    on_rerun: Callable[[], None] | None = None,
 ) -> list[MenuItem]:
     """Pure layout for current state — extracted so it can be unit-tested."""
     return [
@@ -93,6 +96,12 @@ def build_menu_items(
             visible=(state == TrayState.PROCESSING),
         ),
         MenuItem(id=_ID_SEP, type="separator"),
+        MenuItem(
+            id=_ID_RERUN,
+            label="Re-run Last Transcript",
+            enabled=(state == TrayState.IDLE),
+            on_clicked=on_rerun,
+        ),
         MenuItem(id=_ID_STATUS, label="Status", on_clicked=on_status),
         MenuItem(id=_ID_QUIT, label="Quit", on_clicked=on_quit),
     ]
@@ -111,6 +120,8 @@ class TrayApp:
         self._sni: StatusNotifierItem | None = None
         self._menu: DBusMenu | None = None
         self._bus: MessageBus | None = None
+        self._watchdog: RecordingWatchdog | None = None
+        self._notification_tasks: set[asyncio.Task[None]] = set()
 
     def run(self) -> None:
         """Blocking entry point — runs the asyncio loop until Quit fires."""
@@ -164,6 +175,7 @@ class TrayApp:
             on_stop=self._on_stop,
             on_status=self._on_status,
             on_quit=self._on_quit,
+            on_rerun=self._on_rerun,
         )
 
     def _tooltip_text(self) -> str:
@@ -212,14 +224,53 @@ class TrayApp:
             detect_devices(self._settings)
             session_name = self._recorder.start(self._settings)
             logger.info("Recording started: %s", session_name)
+            if self._loop is not None:
+                self._loop.call_soon_threadsafe(self._start_watchdog, session_name)
         except Exception:
             logger.exception("Failed to start recording")
             self._update_state_threadsafe(TrayState.IDLE)
+
+    def _start_watchdog(self, session_name: str) -> None:
+        if self._state != TrayState.RECORDING:
+            return
+        if not (self._settings.auto_stop_hours or self._settings.auto_stop_silence_minutes):
+            return
+        path = session_dir(self._settings, session_name)
+
+        def auto_stop(message: str) -> None:
+            logger.info("%s", message)
+            if self._loop is not None:
+                self._loop.call_soon_threadsafe(self._on_auto_stop, watchdog, session_name)
+
+        watchdog = RecordingWatchdog(
+            path / const.FILE_MONITOR,
+            path / const.FILE_MIC,
+            self._settings,
+            on_status=auto_stop,
+        )
+        self._watchdog = watchdog
+        watchdog.start()
+
+    def _on_auto_stop(self, watchdog: RecordingWatchdog, session_name: str) -> None:
+        if self._watchdog is not watchdog:
+            return
+        session = self._recorder.get_session_info()
+        if session and session["session_name"] == session_name:
+            self._on_stop()
+        else:
+            self._close_watchdog()
+            self._update_state(TrayState.IDLE)
+
+    def _close_watchdog(self) -> None:
+        if self._watchdog is not None:
+            self._watchdog.close()
+            self._watchdog = None
 
     def _on_stop(self) -> None:
         with self._lock:
             if self._state != TrayState.RECORDING:
                 return
+            self._close_watchdog()
             self._update_state(TrayState.PROCESSING)
         threading.Thread(target=self._do_stop_and_process, daemon=True).start()
 
@@ -236,21 +287,75 @@ class TrayApp:
         finally:
             self._update_state_threadsafe(TrayState.IDLE)
 
+    def _on_rerun(self) -> None:
+        with self._lock:
+            if self._state != TrayState.IDLE or self._recorder.is_recording():
+                return
+            self._update_state(TrayState.PROCESSING)
+        threading.Thread(target=self._do_rerun, daemon=True).start()
+
+    def _do_rerun(self) -> None:
+        try:
+            directory = self._settings.vault_path / self._settings.attachments_dir
+            audio = max(
+                (path for path in directory.glob("*.wav") if path.is_file()),
+                key=lambda path: (path.stat().st_mtime_ns, path.name),
+                default=None,
+            )
+            if audio is None:
+                status = "No saved recording found."
+            else:
+                note = process_file(
+                    audio, self._settings, do_summarize=False, on_status=logger.info
+                )
+                status = f"Transcript saved: {note.name}"
+        except Exception:
+            logger.exception("Could not rerun the last transcript")
+            status = "Transcription failed. See the TapeBack logs for details."
+        finally:
+            self._update_state_threadsafe(TrayState.IDLE)
+        if self._loop is not None:
+            self._loop.call_soon_threadsafe(self._notify, status)
+
     def _on_status(self) -> None:
         session = self._recorder.get_session_info()
         if session:
-            logger.info(
-                "Recording: %s (started %s)",
-                session["session_name"],
-                session["started_at"],
-            )
+            status = f"Recording: {session['session_name']} (started {session['started_at']})"
         elif self._state == TrayState.PROCESSING:
-            logger.info("Processing transcript...")
+            status = "Processing transcript…"
         else:
-            logger.info("Idle — ready to record")
+            status = "Idle — ready to record"
+        self._notify(status)
+
+    def _notify(self, status: str) -> None:
+        logger.info("%s", status)
+        if self._bus is not None:
+            task = asyncio.create_task(self._send_notification(status))
+            self._notification_tasks.add(task)
+            task.add_done_callback(self._notification_tasks.discard)
+
+    async def _send_notification(self, status: str) -> None:
+        if self._bus is None:
+            return
+        try:
+            reply = await self._bus.call(
+                Message(
+                    destination="org.freedesktop.Notifications",
+                    path="/org/freedesktop/Notifications",
+                    interface="org.freedesktop.Notifications",
+                    member="Notify",
+                    signature="susssasa{sv}i",
+                    body=["TapeBack", 0, "tapeback", "TapeBack", status, [], {}, -1],
+                )
+            )
+            if reply is not None and reply.message_type == MessageType.ERROR:
+                logger.warning("Desktop notification failed: %s", reply.error_name)
+        except OSError:
+            logger.exception("Could not send desktop notification")
 
     def _on_quit(self) -> None:
         with self._lock:
+            self._close_watchdog()
             if self._state == TrayState.RECORDING:
                 try:
                     monitor_path, _ = self._recorder.stop()
