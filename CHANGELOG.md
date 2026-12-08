@@ -17,6 +17,8 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **TAPEBACK_MIN_SPEAKERS.** New diarization setting passed to pyannote as min_speakers — biases clustering toward at least N speakers when voices merge into one.
 
 ### Fixed
+- **Silence auto-stop.** Ignore steady DC offset in audio level measurements so microphone bias does not keep a quiet recording open.
+- **Recording duration cap.** Count time spent suspended and stop after wake when the cap has expired.
 - **Tray status.** Status now displays a desktop notification with the current recording state.
 - **Tray auto-stop.** Recordings started from the tray now honor the configured duration cap and silence timeout.
 - **Tray icon invisible on COSMIC.** The tray now registers the full bus-name/object-path form, ships real IconPixmap bitmaps plus tapeback-* PNGs under IconThemePath and the user's hicolor theme, and a blank TAPEBACK_AUTO_STOP_* / TAPEBACK_AUDIO_RETENTION_DAYS value disables the knob instead of crashing startup.

@@ -575,9 +575,11 @@ Enable with `systemctl --user enable --now tapeback-meetings-sync.timer`.
 
 ### Auto-stop and audio retention
 
-`TAPEBACK_AUTO_STOP_HOURS=4` caps a recording at four hours;
+`TAPEBACK_AUTO_STOP_HOURS=4` caps a recording at four elapsed hours, including
+system suspend. If the cap expires while asleep, TapeBack stops after wake.
 `TAPEBACK_AUTO_STOP_SILENCE_MINUTES=30` stops when the meeting ended but the
-recorder kept running (both channels silent). Both triggers apply to recordings
+recorder kept running (both channels quiet while awake, ignoring steady
+microphone signal bias). Both triggers apply to recordings
 started with `tapeback start` or the tray. Auto-stopped recordings are transcribed
 as usual. `TAPEBACK_AUDIO_RETENTION_DAYS=30` deletes vault audio
 older than 30 days **only** when its transcript was confirmed uploaded to

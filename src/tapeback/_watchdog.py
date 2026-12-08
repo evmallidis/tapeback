@@ -37,8 +37,15 @@ LEVEL_WINDOW_SECONDS = 2.0
 SILENCE_RMS_THRESHOLD = 100.0
 
 
+def _cap_time() -> float:
+    """Monotonic elapsed time including system suspend on Linux."""
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    return time.monotonic()
+
+
 def _tail_rms(path: Path, bytes_per_second: int, seconds: float) -> float:
-    """RMS of the last `seconds` of a WAV being written, or 0 when unreadable.
+    """DC-free RMS of the last `seconds` of a WAV, or 0 when unreadable.
 
     A recording in progress has no final header sizes, but the raw sample data
     is appended as it arrives, so the tail reads fine. A channel that vanished
@@ -57,7 +64,8 @@ def _tail_rms(path: Path, bytes_per_second: int, seconds: float) -> float:
         return 0.0
     if samples.size == 0:
         return 0.0
-    return float(np.sqrt(np.mean(samples.astype(np.float64) ** 2)))
+    # RMS around the mean measures sound without counting a steady mic bias.
+    return float(np.std(samples, dtype=np.float64))
 
 
 class RecordingWatchdog:
@@ -69,7 +77,7 @@ class RecordingWatchdog:
         mic_path: Path,
         settings: Settings,
         *,
-        started_monotonic: float | None = None,
+        cap_started: float | None = None,
         poll_seconds: float = POLL_SECONDS,
         on_status: Callable[[str], None] | None = None,
     ) -> None:
@@ -77,7 +85,7 @@ class RecordingWatchdog:
         self._monitor_path = monitor_path
         self._mic_path = mic_path
         self._settings = settings
-        self._started = time.monotonic() if started_monotonic is None else started_monotonic
+        self._cap_started = _cap_time() if cap_started is None else cap_started
         self._poll_seconds = poll_seconds
         self._on_status = on_status or (lambda msg: None)
         self._silent_since: float | None = None
@@ -93,13 +101,13 @@ class RecordingWatchdog:
         if self._thread.ident is not None:
             self._thread.join(timeout=5)
 
-    def check_once(self, now: float) -> str | None:
-        """Evaluate both triggers at monotonic time `now`; return the reason, if any.
+    def check_once(self, now: float, *, cap_now: float) -> str | None:
+        """Evaluate silence in awake time and the duration cap in elapsed time.
 
         Separated from the thread so a test can drive time directly.
         """
         hours = self._settings.auto_stop_hours
-        if hours > 0 and now - self._started >= hours * 3600:
+        if hours > 0 and cap_now - self._cap_started >= hours * 3600:
             self.stop_reason = f"recording reached the {hours}h auto-stop cap"
             return self.stop_reason
 
@@ -122,6 +130,6 @@ class RecordingWatchdog:
 
     def _run(self) -> None:
         while not self._closed.wait(self._poll_seconds):
-            if self.check_once(time.monotonic()):
+            if self.check_once(time.monotonic(), cap_now=_cap_time()):
                 self._on_status(f"Auto-stop: {self.stop_reason}")
                 return

@@ -11,6 +11,8 @@
 
 ## What worked (patterns worth keeping)
 
+- 2026-12-08. When auto-stop misses a recording, compare the journal's suspend intervals with the WAV duration and replay both channels through the same RMS windows as the watchdog. A quiet microphone can have enough DC bias to defeat a raw RMS threshold even when the audio is effectively silent.
+
 - 2026-10-05. Running the suite under CPU load found 2 flaky tests in 25 runs that a quiet machine never showed.
 - 2026-10-30. Triage of 317 surviving mutants went to five read-only subagents, one per module group: they rebuilt each mutant from its diff and computed every expected value by running the original, with no pytest, no mutmut and no torch, so the five fit in memory together. The tests written from their reports left 24 survivors, all explained, and the reports found four defects the suite could not see. Their claims were still checked against the code before acting: two of three earlier guesses about `_mask` turned out wrong.
 
